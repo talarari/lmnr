@@ -42,6 +42,8 @@ interface EvaluationDatapointsTableProps {
   scoreRanges: ScoreRanges;
   /** Sticky-left columns (position: sticky during horizontal scroll). Opt-in, passes through to InfiniteDataTable. */
   pinnedLeftColumnIds?: string[];
+  /** Columns rendered first (far-left) but NOT sticky — used for suggested columns. */
+  pinnedColumns?: string[];
 
   datapointId?: string;
   handleRowClick: (row: Row<EvalRow>) => void;
@@ -88,6 +90,7 @@ const EvaluationDatapointsTable = ({
   isComparison,
   scoreRanges,
   pinnedLeftColumnIds,
+  pinnedColumns,
   datapointId,
   handleRowClick,
   getRowHref,
@@ -141,6 +144,7 @@ const EvaluationDatapointsTable = ({
         onRowClick={handleRowClick}
         getRowHref={getRowHref}
         pinnedLeftColumnIds={pinnedLeftColumnIds}
+        pinnedColumns={pinnedColumns}
         className="flex-1"
         sortBy={sortBy}
         sortDirection={sortDirection}

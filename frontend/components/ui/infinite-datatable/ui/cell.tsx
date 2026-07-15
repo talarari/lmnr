@@ -24,6 +24,7 @@ export function InfiniteTableCell<TData extends RowData>({ cell }: InfiniteTable
 
   const isOtherDragging = draggingColumnId && draggingColumnId !== columnId;
   const isPinned = cell.column.getIsPinned() === "left";
+  const isSuggested = cell.column.columnDef.meta?.suggested === true;
 
   const style: CSSProperties = {
     opacity: isDragging ? 0.4 : isOtherDragging ? 0.9 : 1,
@@ -43,6 +44,7 @@ export function InfiniteTableCell<TData extends RowData>({ cell }: InfiniteTable
     <TableCell
       className={cn(
         "relative px-4 m-0 truncate h-full my-auto",
+        isSuggested && "bg-primary-400/5",
         // Opaque baseline + row-state overlays (named `group/row` on TableRow)
         // so the pinned cell reads correctly as OTHER columns scroll underneath it.
         isPinned &&
