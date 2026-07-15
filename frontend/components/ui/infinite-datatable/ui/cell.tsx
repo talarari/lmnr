@@ -38,16 +38,18 @@ export function InfiniteTableCell<TData extends RowData>({ cell }: InfiniteTable
         : "transform 0.2s ease-out, opacity 0.2s ease-out"),
     width: cell.column.getSize(),
     zIndex: isDragging ? 50 : isOtherDragging ? 1 : isPinned ? 10 : 0,
-    // Suggested columns fill the full row height so the surface tint reaches the
-    // row borders (base cells use `my-auto`, which leaves top/bottom gaps).
-    ...(isSuggested ? { alignSelf: "stretch", marginTop: 0, marginBottom: 0 } : {}),
+    // Suggested columns fill the full row height so the tint reaches the row
+    // borders. `h-full` (height:100%) resolves against the auto-height row and
+    // collapses to content height, so drop it (height:auto) and let align-self
+    // stretch fill; zero the auto cross-margins the base cell uses to center.
+    ...(isSuggested ? { alignSelf: "stretch", height: "auto", marginTop: 0, marginBottom: 0 } : {}),
   };
 
   return (
     <TableCell
       className={cn(
         "relative px-4 m-0 truncate h-full my-auto",
-        isSuggested && "bg-surface-700 items-center",
+        isSuggested && "bg-blue-400/5 items-center",
         // Opaque baseline + row-state overlays (named `group/row` on TableRow)
         // so the pinned cell reads correctly as OTHER columns scroll underneath it.
         isPinned &&
