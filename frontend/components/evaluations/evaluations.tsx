@@ -418,7 +418,13 @@ function EvaluationsContent() {
         defaultLayout={defaultLayout}
         onLayoutChanged={onLayoutChanged}
       >
-        <ResizablePanel id="evaluations-groups-panel" defaultSize="288px" minSize="160px" maxSize="50%">
+        <ResizablePanel
+          id="evaluations-groups-panel"
+          className="min-w-0 overflow-hidden"
+          defaultSize="288px"
+          minSize="160px"
+          maxSize="50%"
+        >
           <GroupsList />
         </ResizablePanel>
         <ResizableHandle className="z-30 mx-2 bg-transparent transition-colors duration-200" />
