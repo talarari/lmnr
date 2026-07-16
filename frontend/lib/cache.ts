@@ -273,3 +273,8 @@ export const AUTOCOMPLETE_CACHE_KEY = (resource: string, projectId: string, fiel
 
 export const SPAN_RENDERING_KEY_CACHE_KEY = (projectId: string, schemaFingerprint: string): string =>
   `span_rendering_key:${projectId}:${schemaFingerprint}`;
+
+// Agentic column-suggestion SQL, keyed by (project, suggestion id, sample-row shape)
+// so evals with the same data/target/metadata structure skip the agent loop.
+export const COLUMN_SUGGESTION_CACHE_KEY = (projectId: string, cacheKey: string, fingerprint: string): string =>
+  `column_suggestion:${projectId}:${cacheKey}:${fingerprint}`;
