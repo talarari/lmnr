@@ -61,13 +61,20 @@ We do not want to *own* a schema. We want to *depend on a public contract*.
 | 4 | Enrich | `transform` processor | Apache 2.0 | No |
 | 5 | Buffer | `file_storage` ext + `sending_queue` | Apache 2.0 | No |
 | 6 | Fan out | `otlp` exporter ×N, `awss3` exporter | Apache 2.0 | No |
-| 7 | Eval scheduling | Langfuse code-eval dispatcher | MIT | No — config |
-| 8 | Eval execution | Your Lambda / service | — | **Yes — your logic** |
-| 9 | Thread rollup + sweep | SQL + small worker | — | **Yes — ~100 lines** |
-| 10 | Score write-back | Langfuse score API | MIT | No |
+| 7 | Eval selection | `filter` processor (OTTL) | Apache 2.0 | No |
+| 8 | Trace assembly | `groupbytrace` processor | Apache 2.0 | No |
+| 9 | Eval transport | `kafka` exporter (or `awskinesis` / `otlp`) | Apache 2.0 | No |
+| 10 | Eval scheduling | Langfuse code-eval dispatcher | MIT | No — config |
+| 11 | Eval execution | Your Lambda / service | — | **Yes — your logic** |
+| 12 | Thread rollup + sweep | SQL + small worker | — | **Yes — ~100 lines** |
+| 13 | Score write-back | Langfuse score API | MIT | No |
 
-Two custom blocks. Block 8 is our evaluation logic, which is inherently ours. Block 9 is
+Two custom blocks. Block 11 is our evaluation logic, which is inherently ours. Block 12 is
 the only piece with no off-the-shelf equivalent anywhere — see §6.
+
+Blocks 7–9 exist only if we take the **direct eval sink** option (§6.1). They are pure
+Collector configuration; `groupbytrace` is what makes an eval sink receive assembled traces
+rather than loose spans, without us writing assembly code.
 
 ---
 
@@ -81,22 +88,28 @@ LangChain / deepagents
                                             ▼
                     ┌──────── OTel Collector (gateway) ────────┐
                     │  otlp → gen_ai_normalizer → transform    │
-                    │       → batch  [file_storage queue]      │
+                    │    ├── pipeline: traces  → batch         │
+                    │    └── pipeline: evals   → filter        │
+                    │                          → groupbytrace  │
+                    │              [file_storage queue]        │
                     └──────────────────┬───────────────────────┘
                                        │ fan out
-        ┌──────────────────┬───────────┴────────┬──────────────────┐
-        ▼                  ▼                    ▼                  ▼
-   LangSmith          Langfuse               S3 (raw OTLP)   [optional sink]
-   (OTLP ingest)      (OTLP ingest)          archive         e.g. Laminar
-   UI, deepagents     traces + code-eval     strongest        _v0 SQL contract
-   rendering          dispatcher             contract         + MCP SQL
-                            │
-                            ├─→ code-eval dispatcher ─→ YOUR Lambda ─→ scores back
-                            │   (trace + observation targets)
-                            └─→ Parquet export / Public API ─→ analytics
-
-   thread sweep worker ──────────────────────────────→ YOUR Lambda ─→ scores back
-   (the one custom block)
+   ┌──────────────┬──────────────┬─────┴────────┬───────────────────────┐
+   ▼              ▼              ▼              ▼                       ▼
+LangSmith     Langfuse       S3 (raw OTLP)  [optional sink]     Kafka / Kinesis
+(OTLP)        (OTLP)         archive        e.g. Laminar        ── DIRECT EVAL SINK
+UI,           traces +       strongest      _v0 SQL contract          │
+deepagents    code-eval      contract       + MCP SQL                 │
+rendering     dispatcher                                              │
+                   │                                                  │
+                   ├─→ code-eval dispatcher ─→ YOUR Lambda ←──────────┘
+                   │   (trace + observation)      ▲
+                   └─→ Parquet / Public API       │
+                       ─→ analytics               │
+                                                  │
+   thread sweep worker ───────────────────────────┘
+   (the one custom block)                    all three trigger sources
+                                             → one evaluator → scores back
 ```
 
 Normalization happens **once, before fan-out**, so every sink receives well-formed GenAI
@@ -163,11 +176,56 @@ exporters:
 service:
   extensions: [file_storage]
   pipelines:
-    traces:
+    traces:                                  # storage fan-out
       receivers: [otlp]
       processors: [memory_limiter, gen_ai_normalizer, transform, batch]
       exporters: [otlp/langsmith, otlphttp/langfuse, awss3]
+
+    traces/evals:                            # direct eval sink — see §6.1
+      receivers: [otlp]                      # same receiver, second pipeline
+      processors: [memory_limiter, gen_ai_normalizer, transform,
+                   filter/evalworthy, groupbytrace, batch]
+      exporters: [kafka/evals]
 ```
+
+One receiver feeds both pipelines — standard Collector behaviour, no duplication of
+ingest. The eval pipeline diverges only in its processors and exporter.
+
+### Direct eval sink blocks
+
+```yaml
+processors:
+  filter/evalworthy:                         # select what is worth evaluating
+    error_mode: ignore
+    traces:
+      span:
+        - 'attributes["gen_ai.operation.name"] == nil and attributes["thread.id"] == nil'
+        # drop anything with neither GenAI nor thread context; invert to taste
+
+  groupbytrace:                              # spans in → assembled trace out
+    wait_duration: 30s                       # completion heuristic — tune, see §9
+    num_traces: 100000
+
+exporters:
+  kafka/evals:
+    brokers: [kafka:9092]
+    topic: ai-trace-evals
+    encoding: otlp_proto
+    sending_queue: { enabled: true, storage: file_storage }
+    retry_on_failure: { enabled: true }
+```
+
+`groupbytrace` is the block that matters: it buffers spans by trace id and releases them
+together, so the eval consumer receives an assembled trace rather than loose spans. That
+is the "do not make me reconstruct" requirement solved as **configuration** at the eval
+trigger layer. It is still a completion *heuristic* — `wait_duration` is a guess, same as
+every other approach to a problem OTel has no signal for — but it is a guess made by a
+maintained component rather than by our code.
+
+Kafka is the suggested transport because it gives a replayable log: re-run an eval over
+last week by resetting a consumer offset. `awskinesis` or a plain `otlp` exporter into your
+own receiver work identically from the Collector's side; the replay property is what
+argues for a log.
 
 Verified endpoints: Langfuse OTLP HTTP at `/api/public/otel/v1/traces`
 (`web/src/pages/api/public/otel/v1/traces/index.ts`). Laminar OTLP gRPC on 8001 / HTTP
@@ -198,16 +256,47 @@ Do not use `insecure-local`: it runs user code in the worker process via `node:v
 
 | Source | Covers | Custom code | Use for |
 |---|---|---|---|
-| **Langfuse code-eval dispatcher** | trace, observation | None — config | The default. Filters, sampling, `JobTimeScope NEW\|EXISTING`, retry, and score storage all come free. |
-| **Collector filter branch** | span, real-time | None — config | Cheap always-on checks where sub-second latency matters (PII, moderation). |
+| **Langfuse code-eval dispatcher** | trace, observation | None — config | Backfill (`JobTimeScope: EXISTING`), and anywhere we want Langfuse to own scheduling and score storage. |
+| **Direct eval sink** (§6.1) | span, trace | None — config | Real-time evals, and anything needing the **full span payload**. |
 | **Thread sweep** | thread | ~100 lines | Threads only. No product covers this. |
 
 **The Lego argument:** Langfuse's dispatcher already implements filtering, sampling
-percentage, historical backfill, retry, and score persistence. Rebuilding that in a bespoke
-pipeline is precisely the non-Lego move. Use it for its two targets and write only what it
-does not cover.
+percentage, historical backfill, retry, and score persistence. Rebuilding that wholesale is
+the non-Lego move. But the direct sink is *also* pure configuration — `filter` +
+`groupbytrace` + `kafka` — so choosing it is not a step away from the principle. Pick per
+eval class, not globally.
 
 Same evaluator codebase behind all three — one Lambda, three trigger sources.
+
+### 6.1 Direct eval sink
+
+A second Collector pipeline routes selected traffic straight to our own pipeline, in
+parallel with the storage sinks and independent of any product.
+
+| | Langfuse dispatcher | Direct sink |
+|---|---|---|
+| Latency | Post-ingest — queued after Langfuse writes | Real-time, pre-storage |
+| Payload | **Config-mapped projection only** (`ExtractedVariable[]`, resolved from `mapping.selectedColumnId`) | **Full span data** |
+| Assembly | Langfuse assembles; trace + observation targets | `groupbytrace` assembles |
+| Selection | Langfuse filters + sampling %, via UI/API | Collector OTTL, via config |
+| Backfill | Yes — `JobTimeScope: EXISTING` re-runs history | **No** — stream only; replay via Kafka offset or the S3 archive |
+| Score storage | Automatic, queryable in Langfuse | We write back via score API |
+| Coupling | Requires Langfuse | Requires nothing |
+
+The two rows that decide it:
+
+**Payload.** The dispatcher hands the evaluator a projection defined by variable mapping,
+not the trace. Any eval needing arbitrary access to span attributes, nested tool calls, or
+data nobody thought to map is better served by the direct sink, which carries everything.
+
+**Backfill.** The direct sink is stream-only. An eval shipped with a bug cannot be re-run
+over last week without replaying a Kafka offset or reprocessing the S3 archive. The
+dispatcher can, natively. This is the strongest argument for keeping both.
+
+They are complements, not alternatives: **direct sink for real-time and full-payload evals,
+dispatcher for backfill and for evals where Langfuse-owned scheduling and score storage are
+worth the coupling.** Scores from either path land in Langfuse via the score API, so the UI
+shows one consistent picture regardless of which trigger produced them.
 
 ### The thread block
 
@@ -256,9 +345,14 @@ What has to change when a block is replaced:
 |---|---|---|
 | Emit: LangSmith exporter → OpenInference | npm dep + SDK init per service | Collector config, sinks, storage, evals |
 | Add / remove a sink | One exporter block | Services, other sinks, evals |
-| Langfuse → Laminar as trace surface | Exporter block; eval trigger moves from dispatcher to sweep | Emit, normalization, archive, evaluator code |
+| Langfuse → Laminar as trace surface | Exporter block; eval trigger moves from dispatcher to direct sink | Emit, normalization, archive, evaluator code |
 | Drop LangSmith entirely | Delete one exporter | Everything else |
+| Add / drop the direct eval sink | One pipeline block in `service:` | Storage pipeline, services, evaluator code |
+| Kafka → Kinesis → own OTLP receiver | One exporter block | Everything upstream and the evaluator |
 | GenAI semconv version bump | `gen_ai_normalizer` config | Services, sinks |
+
+The direct eval sink is what makes the third row cheap: with it, dropping Langfuse costs
+the dispatcher's backfill and score storage, not the eval pipeline itself.
 
 `gen_ai_normalizer` is the seam that makes the first row cheap. Without it, changing
 instrumentation means rewriting storage schemas and every eval built on them.
@@ -300,7 +394,12 @@ Carried over from the proxy proposal, which got this part right:
 **Needs testing:**
 
 - `gen_ai_normalizer` coverage against our actual span shapes.
-- Collector throughput and queue sizing at production span volume.
+- **`groupbytrace` `wait_duration` against real deepagents runs.** Long agent turns with
+  slow tool calls may exceed the window and release incomplete traces to the eval sink.
+  Measure p99 trace duration first and set the window above it; watch memory, since
+  `num_traces` × average trace size is held in RAM.
+- Collector throughput and queue sizing at production span volume, with both pipelines
+  running — the eval pipeline doubles processing on selected traffic.
 - Langfuse ingest at our rate; and whether its sessions API holds up as a query.
 - Whether the `LANGSMITH_OTEL_ENABLED` JS SDK floor differs from the Python guidance
   (0.4.25+) found in docs.
