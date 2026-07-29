@@ -80,13 +80,32 @@ rather than loose spans, without us writing assembly code.
 
 ## 4. Pipeline
 
+### Two stages — LangSmith moves from source to sink
+
+LangSmith appears in this design at different positions depending on stage, and conflating
+them **double-writes every trace**. The controlling env vars:
+
+| Stage | Config | LangSmith is | `otlp/langsmith` exporter |
+|---|---|---|---|
+| **1 · Migration** | `LANGSMITH_OTEL_ENABLED=true`<br/>`OTEL_EXPORTER_OTLP_ENDPOINT=<collector>` | Source **and** direct destination — SDK still writes natively | **Must NOT be configured** |
+| **2 · Target** | `LANGSMITH_OTEL_ENABLED=true`<br/>`LANGSMITH_OTEL_ONLY=true`<br/>`OTEL_EXPORTER_OTLP_ENDPOINT=<collector>` | Sink only, fed through the Collector | **Yes** |
+
+Stage 1 is the safe cutover: services keep reaching LangSmith exactly as before while the
+Collector path is validated in parallel. Stage 2 makes LangSmith just another sink —
+swappable, and the point of the whole design.
+
+**Adding the `otlp/langsmith` exporter while still in stage 1 sends every trace to LangSmith
+twice.** Flip `LANGSMITH_OTEL_ONLY=true` in the same change as adding the exporter.
+
+The diagram below shows **stage 2**.
+
 ### Dataflow
 
 ```mermaid
 flowchart LR
   subgraph EMIT["1 · Emit — swappable"]
     direction TB
-    E1["LANGSMITH_OTEL_ENABLED=true<br/>today · one env var"]
+    E1["LangSmith SDK<br/>OTEL_ENABLED + OTEL_ONLY"]
     E2["OpenInference instrumentation<br/>later · LangSmith-independent"]
     E3["AI SDK v7 native telemetry<br/>where applicable"]
   end
@@ -187,9 +206,11 @@ processors:
     timeout: 5s
 
 exporters:
-  otlp/langsmith:
+  otlp/langsmith:                            # STAGE 2 ONLY — see §4.
     endpoint: https://api.smith.langchain.com/otel
     headers: { x-api-key: ${LANGSMITH_API_KEY} }
+    # Requires LANGSMITH_OTEL_ONLY=true on every service already cut over,
+    # or LangSmith receives each trace twice.
 
   otlphttp/langfuse:
     endpoint: https://<langfuse-host>/api/public/otel
@@ -464,7 +485,7 @@ What has to change when a block is replaced:
 | Emit: LangSmith exporter → OpenInference | npm dep + SDK init per service | Collector config, sinks, storage, evals |
 | Add / remove a sink | One exporter block | Services, other sinks, evals |
 | Langfuse → Laminar as trace surface | Exporter block; eval trigger moves from dispatcher to direct sink | Emit, normalization, archive, evaluator code |
-| Drop LangSmith entirely | Delete one exporter | Everything else |
+| Drop LangSmith entirely | Delete one exporter — **stage 2 only**; in stage 1 it also needs an emit-side change per service | Everything else |
 | Add / drop the direct eval sink | One pipeline block in `service:` | Storage pipeline, services, evaluator code |
 | Kafka → Kinesis → own OTLP receiver | One exporter block | Everything upstream and the evaluator |
 | GenAI semconv version bump | `gen_ai_normalizer` config | Services, sinks |
@@ -482,8 +503,10 @@ instrumentation means rewriting storage schemas and every eval built on them.
 Carried over from the proxy proposal, which got this part right:
 
 1. Stand up the Collector and the Langfuse sink in isolation. No services pointed at them.
-2. Enable `LANGSMITH_OTEL_ENABLED=true` on **one** service. It keeps reaching LangSmith
-   normally — emission is additive, so there is no dual-write hack and no data-loss window.
+   **Do not** configure the `otlp/langsmith` exporter yet.
+2. **Stage 1.** Set `LANGSMITH_OTEL_ENABLED=true` + `OTEL_EXPORTER_OTLP_ENDPOINT` on **one**
+   service. It keeps reaching LangSmith natively — emission is additive, so there is no
+   dual-write hack and no data-loss window.
 3. Run the **fidelity diff**: one deep multi-subagent deepagents run, captured natively in
    LangSmith and via OTel. Compare the trees. This is the gate — see §9.
 4. Wire the Langfuse code-eval dispatcher to a trivial Lambda. Confirm end-to-end latency
@@ -493,6 +516,9 @@ Carried over from the proxy proposal, which got this part right:
 7. Bake in parallel against the existing bulk-export/DuckDB pipeline for a defined window;
    compare output.
 8. Decommission bulk-export, parquet, and DuckDB only after parity is confirmed.
+9. **Stage 2**, once every service is cut over: set `LANGSMITH_OTEL_ONLY=true` **and** add
+   the `otlp/langsmith` exporter in the same change. LangSmith becomes a pure sink and the
+   emit layer is free — swapping to OpenInference, or dropping LangSmith, is now config.
 
 ---
 
