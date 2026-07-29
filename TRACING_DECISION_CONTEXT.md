@@ -254,12 +254,20 @@ violate the "no polling" requirement.
 
 ### Eval pipeline shape
 
-```
-traces ──watermark──→ threads table
-                          │
-       idle sweep ────────┤
-       app close ─────────┤──→ eval queue → our Lambda/service → scores
-       turn tick ─────────┘
+```mermaid
+flowchart LR
+  TR["traces"] -->|watermark| TH["threads table"]
+  TH --> IS["idle sweep"]
+  AC["app-emitted close"] --> Q
+  TT["turn tick · sampled"] --> Q
+  IS --> Q["eval queue"]
+  Q --> EV["our Lambda / service"]
+  EV --> SC["scores"]
+
+  classDef store fill:#e8f0fe,stroke:#4285f4,color:#111
+  classDef trig fill:#fef7e0,stroke:#f9ab00,color:#111
+  class TR,TH store
+  class IS,AC,TT trig
 ```
 
 Trace-level evals can arrive via Langfuse's code-eval dispatcher and thread-level via our

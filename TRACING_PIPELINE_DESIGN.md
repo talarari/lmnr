@@ -80,37 +80,72 @@ rather than loose spans, without us writing assembly code.
 
 ## 4. Pipeline
 
+### Dataflow
+
+```mermaid
+flowchart LR
+  subgraph EMIT["1 · Emit — swappable"]
+    direction TB
+    E1["LANGSMITH_OTEL_ENABLED=true<br/>today · one env var"]
+    E2["OpenInference instrumentation<br/>later · LangSmith-independent"]
+    E3["AI SDK v7 native telemetry<br/>where applicable"]
+  end
+
+  subgraph COL["2-6 · OTel Collector — gateway"]
+    direction TB
+    RX["otlp receiver"]
+    NRM["gen_ai_normalizer<br/>normalize ONCE"]
+    TRF["transform<br/>thread.id"]
+    PT["pipeline: traces<br/>batch"]
+    PE["pipeline: evals<br/>filter → groupbytrace"]
+    RX --> NRM --> TRF
+    TRF --> PT
+    TRF --> PE
+  end
+
+  EMIT -->|OTLP| RX
+
+  PT --> LS["LangSmith<br/>UI · deepagents rendering"]
+  PT --> LF["Langfuse<br/>traces · code-eval dispatcher"]
+  PT --> S3["S3 archive<br/>raw OTLP · strongest contract"]
+  PT -.->|optional| LM["Laminar<br/>_v0 SQL contract · MCP SQL"]
+  PE --> KF["Kafka<br/>direct eval sink · replayable"]
+
+  classDef std fill:#e8f0fe,stroke:#4285f4,color:#111
+  classDef sink fill:#e6f4ea,stroke:#34a853,color:#111
+  classDef opt fill:#f5f5f5,stroke:#9aa0a6,color:#111,stroke-dasharray:4 3
+  class RX,NRM,TRF,PT,PE std
+  class LS,LF,S3,KF sink
+  class LM,E2,E3 opt
 ```
-LangChain / deepagents
-  └─ LANGSMITH_OTEL_ENABLED=true ─── OTLP ──┐
-     (later: OpenInference instrumentation) │
-     (or: AI SDK v7 native telemetry)       │
-                                            ▼
-                    ┌──────── OTel Collector (gateway) ────────┐
-                    │  otlp → gen_ai_normalizer → transform    │
-                    │    ├── pipeline: traces  → batch         │
-                    │    └── pipeline: evals   → filter        │
-                    │                          → groupbytrace  │
-                    │              [file_storage queue]        │
-                    └──────────────────┬───────────────────────┘
-                                       │ fan out
-   ┌──────────────┬──────────────┬─────┴────────┬───────────────────────┐
-   ▼              ▼              ▼              ▼                       ▼
-LangSmith     Langfuse       S3 (raw OTLP)  [optional sink]     Kafka / Kinesis
-(OTLP)        (OTLP)         archive        e.g. Laminar        ── DIRECT EVAL SINK
-UI,           traces +       strongest      _v0 SQL contract          │
-deepagents    code-eval      contract       + MCP SQL                 │
-rendering     dispatcher                                              │
-                   │                                                  │
-                   ├─→ code-eval dispatcher ─→ YOUR Lambda ←──────────┘
-                   │   (trace + observation)      ▲
-                   └─→ Parquet / Public API       │
-                       ─→ analytics               │
-                                                  │
-   thread sweep worker ───────────────────────────┘
-   (the one custom block)                    all three trigger sources
-                                             → one evaluator → scores back
+
+Normalization happens once, before the split, so every sink and the eval pipeline all
+receive well-formed GenAI semconv.
+
+### Eval triggering
+
+Three sources, one evaluator, scores back to one place:
+
+```mermaid
+flowchart LR
+  LF["Langfuse code-eval dispatcher<br/>config only"]
+  KF["Kafka · direct eval sink<br/>config only"]
+  SW["Thread sweep worker<br/>~100 lines · the one gap"]
+  EV["Your evaluator<br/>Lambda / service"]
+  SC["Langfuse score API"]
+
+  LF -->|"trace + observation<br/>backfill capable"| EV
+  KF -->|"span + trace<br/>full payload · real-time"| EV
+  SW -->|"thread"| EV
+  EV --> SC --> Q["Scores queryable<br/>and visible in UI"]
+
+  classDef cfg fill:#e8f0fe,stroke:#4285f4,color:#111
+  classDef mine fill:#fef7e0,stroke:#f9ab00,color:#111
+  class LF,KF cfg
+  class SW,EV mine
 ```
+
+Yellow is ours to write; blue is configuration.
 
 Normalization happens **once, before fan-out**, so every sink receives well-formed GenAI
 semconv. Laminar's ingest parses `gen_ai.*` natively; Langfuse is OTel-native; LangSmith
