@@ -90,9 +90,12 @@ API v2 caps at 1000 rows and forbids grouping by `id` / `traceId` / `userId` / `
 — a dashboard API, not an analytical engine. Langfuse states plainly the ClickHouse schema
 is **not a stable API contract**.
 
-### Laminar **[src]** — reference implementation, not a candidate
+### Laminar **[src]**
 
-Read for architectural patterns. Two worth carrying forward:
+Read for architectural patterns, and a live candidate on two axes — a versioned `_v0` SQL
+contract over assembled traces, and `signals` as an eval trigger (see below).
+
+Two patterns worth carrying forward regardless of whether we adopt it:
 
 **Content-addressed dedup** — BLAKE3 over canonical JSON into a project-scoped
 `deduped_content` table, reconstructed at read via a ClickHouse dictionary. Directly
@@ -105,9 +108,15 @@ tokens/cost via `+ EXCLUDED`), then filters evaluate against **accumulated state
 batch** (`matches_filters(&self, spans, filters)`; see the comment at `db/trace.rs:207`).
 Trades "detect completion" for "fire exactly once" — a materially easier problem.
 
-Against it as a product: `signals` (the continuous-eval engine) is closed — the OSS repo
-ships 42 lines of stubs. Sessions are a `session_id` grouping column, not an entity.
-Smallest vendor by a wide margin.
+`signals` — the continuous-eval engine — is **not in the OSS repo** (42 lines of stubs), but
+that is a packaging fact, not a blocker: it is available hosted or under licence, and paying
+for capability is acceptable. Architecturally it is the closest thing found to "register a
+filter and get a stream," since it fires on the ingest path against accumulated trace state
+rather than post-write. The filter-evaluation half is OSS and was read directly; the firing
+half is not, so treat its behaviour as inferred until trialled.
+
+Genuine reservations: sessions are a `session_id` grouping column rather than an entity, and
+it is the smallest vendor under consideration by a wide margin.
 
 ### LangSmith — incumbent, from our own use
 

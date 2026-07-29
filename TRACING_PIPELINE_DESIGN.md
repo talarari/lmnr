@@ -362,29 +362,53 @@ natively.
 
 ### Availability is a product-selection criterion
 
-Option B only exists where a product offers a usable extension point, and among the
-candidates that is currently a short list:
+Option B only exists where a product offers a usable extension point:
 
-| Product | Option B available? |
-|---|---|
-| **Langfuse** | **Yes** — code-eval dispatcher to our own Lambda |
-| LangSmith | No — evaluators run in a constrained network and cannot reach our code. This was the original blocker. |
-| Laminar | No — its equivalent (`signals`) is closed source; OSS ships 42 lines of stubs |
+| Product | Option B | How |
+|---|---|---|
+| **Langfuse** | **Yes** | Code-eval dispatcher → our Lambda. MIT core, works self-hosted. |
+| **Laminar** | **Yes** | `signals`. Not in the OSS repo — available hosted or under licence. |
+| **LangSmith** | **No** | Evaluators run in a constrained network and cannot reach our code. |
 
-So "hook into a product downstream" today means "hook into Langfuse." That cuts both ways:
-it is a reason to weight Langfuse in the sink decision, **and** a reason to prefer Option A
-if we would rather not have the eval path depend on a sink choice at all.
+**Two different kinds of "no" here, and only one is real.** Laminar's `signals` living
+outside the OSS repo is a *packaging* fact — hosted or licensed, the capability exists, and
+we have already established that paying for capability is acceptable. LangSmith's is a
+*capability* limit: no commercial arrangement changes it, which is why it was the original
+blocker.
 
-Option A is available regardless of which products we run, or whether we run any.
+**Laminar's `signals` is architecturally the closest thing to "register a filter and get a
+stream."** It evaluates on the ingest path rather than post-ingest, and it fires against
+accumulated trace state without waiting for completion — the `matches_filters(&self, spans,
+filters)` pattern in `db/trace.rs`, where `self` is the trace merged across all prior
+batches and `spans` is the current one. That is a materially different trigger model from
+Langfuse's queued, post-write dispatcher, and closer to what we asked for.
+
+*Verification caveat:* the filter-evaluation half is in the OSS repo and was read directly.
+The firing and event-production half (`signals/private/postprocess.rs`, `trigger.rs`) is
+not, so its behaviour is inferred from the OSS-side integration points rather than
+observed. Worth a trial before relying on the description.
+
+Option A remains available regardless of which products we run, or whether we run any.
 
 ### Choosing
 
-They compose — nothing prevents running both, and scores from either land in Langfuse via
-the score API, so the UI shows one consistent picture. A defensible split is Option A for
-real-time and full-payload evals, Option B for anything needing backfill or where
-product-owned scheduling earns its coupling.
+They compose — nothing prevents running both, and scores from either can land in one place
+so the UI shows a consistent picture. A defensible split is Option A for real-time and
+full-payload evals, Option B for anything needing backfill or where product-owned
+scheduling earns its coupling.
 
-But the simpler position is also defensible: **Option A alone, with the archive as the
+**Option B is itself two different products with different trigger models**, and that
+choice is worth making explicitly rather than defaulting to whichever sink we picked first:
+
+| | Langfuse dispatcher | Laminar signals |
+|---|---|---|
+| Trigger point | Post-ingest, queued | On the ingest path |
+| Completion | Waits for the target to exist | Fires against accumulated state, no wait |
+| Backfill | Native (`JobTimeScope: EXISTING`) | Unverified |
+| Licensing | MIT core, self-hosted | Hosted or licensed |
+| Targets | trace, observation | trace-shaped; no session |
+
+And the simplest position remains defensible: **Option A alone, with the archive as the
 backfill path.** It costs one more piece of our own machinery and buys complete
 independence from the sink decision. Worth deciding deliberately rather than defaulting to
 both because both are available.
