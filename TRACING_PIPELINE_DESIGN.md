@@ -287,58 +287,117 @@ Do not use `insecure-local`: it runs user code in the worker process via `node:v
 
 ---
 
-## 6. Eval triggering — three sources, matched to what they cover
+## 6. Where to hook the eval pipeline — two options
 
-| Source | Covers | Custom code | Use for |
-|---|---|---|---|
-| **Langfuse code-eval dispatcher** | trace, observation | None — config | Backfill (`JobTimeScope: EXISTING`), and anywhere we want Langfuse to own scheduling and score storage. |
-| **Direct eval sink** (§6.1) | span, trace | None — config | Real-time evals, and anything needing the **full span payload**. |
-| **Thread sweep** | thread | ~100 lines | Threads only. No product covers this. |
+Our evaluator needs two things: a **trigger** and a **payload**. There are two places to
+get them, and they are genuine alternatives worth weighing rather than a foregone
+conclusion.
 
-**The Lego argument:** Langfuse's dispatcher already implements filtering, sampling
-percentage, historical backfill, retry, and score persistence. Rebuilding that wholesale is
-the non-Lego move. But the direct sink is *also* pure configuration — `filter` +
-`groupbytrace` + `kafka` — so choosing it is not a step away from the principle. Pick per
-eval class, not globally.
+```mermaid
+flowchart LR
+  COL["OTel Collector"]
+  A["Option A · hook on top<br/>filter → groupbytrace → Kafka"]
+  PROD["Product<br/>e.g. Langfuse"]
+  B["Option B · hook into product<br/>code-eval dispatcher"]
+  EV["Your evaluator"]
 
-Same evaluator codebase behind all three — one Lambda, three trigger sources.
+  COL --> A --> EV
+  COL --> PROD --> B --> EV
 
-### 6.1 Direct eval sink
+  classDef mine fill:#fef7e0,stroke:#f9ab00,color:#111
+  classDef cfg fill:#e8f0fe,stroke:#4285f4,color:#111
+  class A,B cfg
+  class EV mine
+```
+
+### Option A — hook on top
 
 A second Collector pipeline routes selected traffic straight to our own pipeline, in
-parallel with the storage sinks and independent of any product.
+parallel with the storage sinks and **independent of every product**.
 
-| | Langfuse dispatcher | Direct sink |
+Blocks: `filter` (OTTL) → `groupbytrace` → `kafka`. All configuration.
+
+*We get:* full span payload, real-time delivery, a replayable log, and selection logic
+expressed in OTTL next to the rest of the pipeline. Works with zero products attached, or
+with any of them.
+
+*We own:* selection rules, retry semantics beyond what the exporter provides, any backfill
+strategy, and score write-back.
+
+### Option B — hook into a product downstream
+
+Use the product's own evaluator extension point, and let it decide what to evaluate and
+when.
+
+Today this means **Langfuse's code-eval dispatcher** — verified to invoke a Lambda in our
+account, our VPC, with our egress (§5). It is configuration, not code.
+
+*We get:* filtering, sampling percentage, `JobTimeScope: NEW | EXISTING` backfill, retry,
+and score persistence — all of it free and already built.
+
+*We own:* only the evaluator body.
+
+### Comparison
+
+| | A — on top | B — into product |
 |---|---|---|
-| Latency | Post-ingest — queued after Langfuse writes | Real-time, pre-storage |
-| Payload | **Config-mapped projection only** (`ExtractedVariable[]`, resolved from `mapping.selectedColumnId`) | **Full span data** |
-| Assembly | Langfuse assembles; trace + observation targets | `groupbytrace` assembles |
-| Selection | Langfuse filters + sampling %, via UI/API | Collector OTTL, via config |
-| Backfill | Yes — `JobTimeScope: EXISTING` re-runs history | **No** — stream only; replay via Kafka offset or the S3 archive |
-| Score storage | Automatic, queryable in Langfuse | We write back via score API |
-| Coupling | Requires Langfuse | Requires nothing |
+| Latency | Real-time, pre-storage | Post-ingest, queued |
+| Payload | **Full span data** | **Config-mapped projection** (`ExtractedVariable[]`, resolved from `mapping.selectedColumnId`) |
+| Assembly | `groupbytrace` | The product's — trace + observation targets |
+| Selection | Collector OTTL | Product UI/API — filters + sampling % |
+| Backfill | **No** — stream only; replay a Kafka offset or reprocess the S3 archive | **Yes** — native |
+| Score storage | We write back via score API | Automatic, immediately queryable |
+| Coupling | None | Requires that product |
+| Custom code | None | None |
 
-The two rows that decide it:
+The two rows that actually decide it:
 
 **Payload.** The dispatcher hands the evaluator a projection defined by variable mapping,
 not the trace. Any eval needing arbitrary access to span attributes, nested tool calls, or
-data nobody thought to map is better served by the direct sink, which carries everything.
+data nobody thought to map is better served by Option A, which carries everything.
 
-**Backfill.** The direct sink is stream-only. An eval shipped with a bug cannot be re-run
-over last week without replaying a Kafka offset or reprocessing the S3 archive. The
-dispatcher can, natively. This is the strongest argument for keeping both.
+**Backfill.** Option A is stream-only. An eval shipped with a bug cannot be re-run over
+last week without replaying a Kafka offset or reprocessing the archive. Option B does it
+natively.
 
-They are complements, not alternatives: **direct sink for real-time and full-payload evals,
-dispatcher for backfill and for evals where Langfuse-owned scheduling and score storage are
-worth the coupling.** Scores from either path land in Langfuse via the score API, so the UI
-shows one consistent picture regardless of which trigger produced them.
+### Availability is a product-selection criterion
 
-### The thread block
+Option B only exists where a product offers a usable extension point, and among the
+candidates that is currently a short list:
+
+| Product | Option B available? |
+|---|---|
+| **Langfuse** | **Yes** — code-eval dispatcher to our own Lambda |
+| LangSmith | No — evaluators run in a constrained network and cannot reach our code. This was the original blocker. |
+| Laminar | No — its equivalent (`signals`) is closed source; OSS ships 42 lines of stubs |
+
+So "hook into a product downstream" today means "hook into Langfuse." That cuts both ways:
+it is a reason to weight Langfuse in the sink decision, **and** a reason to prefer Option A
+if we would rather not have the eval path depend on a sink choice at all.
+
+Option A is available regardless of which products we run, or whether we run any.
+
+### Choosing
+
+They compose — nothing prevents running both, and scores from either land in Langfuse via
+the score API, so the UI shows one consistent picture. A defensible split is Option A for
+real-time and full-payload evals, Option B for anything needing backfill or where
+product-owned scheduling earns its coupling.
+
+But the simpler position is also defensible: **Option A alone, with the archive as the
+backfill path.** It costs one more piece of our own machinery and buys complete
+independence from the sink decision. Worth deciding deliberately rather than defaulting to
+both because both are available.
+
+### The thread block — orthogonal to both options
+
+Threads are not covered by Option A or Option B. This block is required either way.
 
 `EvalTargetObject` is `TRACE | DATASET | EVENT | EXPERIMENT` — **no session target**;
 `sessionId` is a filter field only. Threads are also absent from the Parquet export
-(`traces | observations | scores | observations_v2`). Nothing in the market covers this in
-TypeScript.
+(`traces | observations | scores | observations_v2`). And `groupbytrace` groups by trace,
+not by session, so Option A does not reach them either. Nothing in the market covers this
+in TypeScript.
 
 Nothing signals a thread is "over" — no such event exists, because a user can always
 return. Three triggers, combinable:
